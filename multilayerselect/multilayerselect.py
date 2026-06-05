@@ -23,11 +23,24 @@
 
 import configparser
 import os
+import re
 from functools import partial
 
-from qgis.core import Qgis, QgsProject, QgsProjectVersion, QgsVectorLayer
-from qgis.gui import QgsGui
-from qgis.PyQt.QtCore import QCoreApplication, QObject, QSettings, QTranslator
+from qgis.core import (
+    Qgis,
+    QgsCoordinateTransform,
+    QgsFeature,
+    QgsField,
+    QgsFields,
+    QgsGeometry,
+    QgsProject,
+    QgsProjectVersion,
+    QgsVectorFileWriter,
+    QgsVectorLayer,
+    QgsWkbTypes,
+)
+from qgis.gui import QgsGui, QgsVectorLayerSaveAsDialog
+from qgis.PyQt.QtCore import QCoreApplication, QObject, QSettings, QTranslator, QVariant
 from qgis.PyQt.QtGui import QColor, QIcon
 from qgis.PyQt.QtWidgets import QAction, QMessageBox, QToolBar, QToolButton, QWidget
 
@@ -223,6 +236,17 @@ class MultiLayerSelect:
         self.select_by_expr_action.triggered.connect(self.select_by_expression)
         self.advanced_selection_tool_button.addAction(self.select_by_expr_action)
 
+        self.export_selection_action = QAction(
+            QIcon(":/images/themes/default/mActionFileSave.svg"),
+            self.tr("Export Selected Features...") + disambiguator,
+            parent=self.action_container,
+        )
+        self.export_selection_action.setToolTip("<b>{}</b>".format(self.export_selection_action.text()))
+        self.export_selection_action.setObjectName("actionMultiSelectExport")
+        self.export_selection_action.triggered.connect(self.export_selected_features)
+        self.advanced_selection_tool_button.addAction(self.export_selection_action)
+        self.plugin_menu.addAction(self.export_selection_action)
+
         self.toolbar.addWidget(self.advanced_selection_tool_button)
 
         self.deselect_all_action = QAction(
@@ -403,6 +427,319 @@ class MultiLayerSelect:
             self.embedded_advanced_tool_button.setDefaultAction(self.select_by_expr_action)
         update_status_message()
 
+    def export_selected_features(self):
+        """Export selected features from every selected vector layer as one layer"""
+
+        selected_layers = [
+            layer
+            for layer in QgsProject.instance().mapLayers().values()
+            if isinstance(layer, QgsVectorLayer) and layer.selectedFeatureCount() > 0
+        ]
+
+        if not selected_layers:
+            QMessageBox.information(
+                self.iface.mainWindow(),
+                self.tr("Export Selected Features"),
+                self.tr("No selected features were found in any vector layer."),
+            )
+            return
+
+        export_layer, warning = self._combined_selection_layer(selected_layers)
+        if not export_layer or not export_layer.isValid() or export_layer.featureCount() == 0:
+            QMessageBox.warning(
+                self.iface.mainWindow(),
+                self.tr("Export Selected Features"),
+                self.tr("Could not create a combined layer from the selected features."),
+            )
+            return
+
+        export_layer.selectAll()
+
+        dialog_options = getattr(
+            getattr(QgsVectorLayerSaveAsDialog, "Option", QgsVectorLayerSaveAsDialog),
+            "AllOptions",
+        )
+        dialog = QgsVectorLayerSaveAsDialog(export_layer, dialog_options, self.iface.mainWindow())
+        dialog.setMapCanvas(self.iface.mapCanvas())
+        dialog.setOnlySelected(True)
+        dialog.setAddToCanvas(True)
+
+        dialog_result = dialog.exec_() if hasattr(dialog, "exec_") else dialog.exec()
+        if not dialog_result:
+            return
+
+        self.advanced_selection_tool_button.setDefaultAction(self.export_selection_action)
+        if self.embedded_advanced_tool_button:
+            self.embedded_advanced_tool_button.setDefaultAction(self.export_selection_action)
+
+        filename = dialog.fileName()
+        if not filename:
+            return
+
+        options = self._save_options_from_dialog(dialog, export_layer)
+        result, message = self._write_layer(export_layer, filename, options)
+
+        if result != QgsVectorFileWriter.NoError:
+            QMessageBox.warning(
+                self.iface.mainWindow(),
+                self.tr("Export Selected Features"),
+                message or self.tr("Export failed."),
+            )
+            return
+
+        if dialog.addToCanvas():
+            self._add_saved_layer_to_project(filename, options.layerName)
+
+        message = self.tr("Exported {0} selected feature(s) to:\n{1}").format(export_layer.featureCount(), filename)
+        if warning:
+            message = "{}\n\n{}".format(message, warning)
+
+        QMessageBox.information(
+            self.iface.mainWindow(),
+            self.tr("Export Selected Features"),
+            message,
+        )
+
+    def _combined_selection_layer(self, selected_layers):
+        """Create one memory layer containing all selected features"""
+
+        crs = self._combined_layer_crs(selected_layers)
+        wkb_type, mixed_geometry = self._combined_layer_wkb_type(selected_layers)
+        uri = self._memory_layer_uri(wkb_type, crs)
+        export_layer = QgsVectorLayer(uri, self.tr("Multilayer Selected Features"), "memory")
+
+        fields, field_maps = self._combined_fields(selected_layers)
+        provider = export_layer.dataProvider()
+        provider.addAttributes(fields)
+        export_layer.updateFields()
+
+        features = []
+        next_feature_id = 1
+        for layer in selected_layers:
+            transform = None
+            if layer.crs().isValid() and crs.isValid() and layer.crs() != crs:
+                transform = QgsCoordinateTransform(layer.crs(), crs, QgsProject.instance())
+
+            for source_feature in layer.selectedFeatures():
+                feature = QgsFeature(export_layer.fields())
+                feature.setId(next_feature_id)
+                next_feature_id += 1
+                attributes = [None] * export_layer.fields().count()
+                attributes[0] = layer.name()
+
+                for source_index, destination_name in field_maps[layer.id()].items():
+                    destination_index = export_layer.fields().indexFromName(destination_name)
+                    attributes[destination_index] = source_feature.attributes()[source_index]
+
+                if wkb_type != QgsWkbTypes.NoGeometry and source_feature.hasGeometry():
+                    geometry = QgsGeometry(source_feature.geometry())
+                    if transform:
+                        geometry.transform(transform)
+                    if not mixed_geometry and QgsWkbTypes.isMultiType(wkb_type):
+                        geometry.convertToMultiType()
+                    feature.setGeometry(geometry)
+
+                feature.setAttributes(attributes)
+                features.append(feature)
+
+        provider.addFeatures(features)
+        export_layer.updateExtents()
+
+        warning = ""
+        if mixed_geometry:
+            warning = self.tr(
+                "The selection contains mixed geometry types. The temporary export layer uses GeometryCollection; "
+                "some formats may not support this."
+            )
+
+        return export_layer, warning
+
+    def _combined_fields(self, selected_layers):
+        """Return fields for the combined layer and a source-to-output field map"""
+
+        fields = QgsFields()
+        fields.append(QgsField("source_layer", QVariant.String))
+
+        reserved_names = {"fid", "ogc_fid", "objectid"}
+        used_names = {"source_layer": True, **{name: True for name in reserved_names}}
+        field_by_name = {}
+        field_maps = {}
+
+        for layer in selected_layers:
+            field_maps[layer.id()] = {}
+
+            for index, field in enumerate(layer.fields()):
+                name = self._safe_field_name(field.name())
+
+                if name.lower() in reserved_names:
+                    name = self._unique_field_name("{}_{}".format(layer.name(), field.name()), used_names)
+                    output_field = QgsField(name, field.type(), field.typeName(), field.length(), field.precision())
+                    fields.append(output_field)
+                    field_by_name[name.lower()] = output_field
+                    field_maps[layer.id()][index] = name
+
+        for layer in selected_layers:
+            for index, field in enumerate(layer.fields()):
+                name = self._safe_field_name(field.name())
+                if name.lower() in reserved_names:
+                    continue
+
+                existing_field = field_by_name.get(name.lower())
+                if existing_field and existing_field.type() != field.type():
+                    name = self._unique_field_name("{}_{}".format(layer.name(), field.name()), used_names)
+                elif name.lower() not in used_names:
+                    used_names[name.lower()] = True
+
+                if name.lower() not in field_by_name:
+                    output_field = QgsField(name, field.type(), field.typeName(), field.length(), field.precision())
+                    fields.append(output_field)
+                    field_by_name[name.lower()] = output_field
+
+                field_maps[layer.id()][index] = name
+
+        return fields, field_maps
+
+    def _safe_field_name(self, field_name):
+        """Return a simple output field name"""
+
+        name = re.sub(r"[^0-9A-Za-z_]+", "_", field_name).strip("_")
+        if not name:
+            name = "field"
+        if name[0].isdigit():
+            name = "f_{}".format(name)
+        return name[:60]
+
+    def _unique_field_name(self, field_name, used_names):
+        """Return a unique output field name"""
+
+        name = self._safe_field_name(field_name)
+        candidate = name
+        suffix = 2
+        while candidate.lower() in used_names:
+            candidate = "{}_{}".format(name[:55], suffix)
+            suffix += 1
+
+        used_names[candidate.lower()] = True
+        return candidate
+
+    def _combined_layer_crs(self, selected_layers):
+        """Return the CRS for the temporary combined layer"""
+
+        for layer in selected_layers:
+            if layer.crs().isValid():
+                return layer.crs()
+
+        return QgsProject.instance().crs()
+
+    def _combined_layer_wkb_type(self, selected_layers):
+        """Return a single WKB type for the temporary combined layer"""
+
+        geometry_types = set()
+        first_wkb_type = QgsWkbTypes.NoGeometry
+
+        for layer in selected_layers:
+            layer_wkb_type = layer.wkbType()
+            geometry_type = QgsWkbTypes.geometryType(layer_wkb_type)
+            if geometry_type == QgsWkbTypes.NullGeometry:
+                continue
+
+            geometry_types.add(geometry_type)
+            if first_wkb_type == QgsWkbTypes.NoGeometry:
+                first_wkb_type = layer_wkb_type
+
+        if not geometry_types:
+            return QgsWkbTypes.NoGeometry, False
+
+        if len(geometry_types) > 1:
+            return QgsWkbTypes.GeometryCollection, True
+
+        return QgsWkbTypes.multiType(QgsWkbTypes.flatType(first_wkb_type)), False
+
+    def _memory_layer_uri(self, wkb_type, crs):
+        """Return a memory provider URI for the combined layer"""
+
+        geometry_type = "None" if wkb_type == QgsWkbTypes.NoGeometry else QgsWkbTypes.displayString(wkb_type)
+        if crs.isValid() and geometry_type != "None":
+            return "{}?crs={}".format(geometry_type, crs.authid())
+        return geometry_type
+
+    def _save_options_from_dialog(self, dialog, layer):
+        """Build vector writer options from QGIS' native save dialog"""
+
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = dialog.format()
+        options.fileEncoding = dialog.encoding()
+        options.layerName = dialog.layerName()
+        options.datasourceOptions = dialog.datasourceOptions()
+        options.layerOptions = dialog.layerOptions()
+        options.onlySelectedFeatures = dialog.onlySelected()
+        options.actionOnExistingFile = dialog.creationActionOnExistingFile()
+        options.forceMulti = dialog.forceMulti()
+        options.includeZ = dialog.includeZ()
+        options.symbologyExport = dialog.symbologyExport()
+        options.symbologyScale = dialog.scale()
+
+        selected_attributes = dialog.selectedAttributes()
+        if selected_attributes:
+            options.attributes = selected_attributes
+
+        attribute_names = dialog.attributesExportNames()
+        if attribute_names:
+            options.attributesExportNames = attribute_names
+
+        if not dialog.automaticGeometryType():
+            options.overrideGeometryType = dialog.geometryType()
+
+        if dialog.hasFilterExtent():
+            options.filterExtent = dialog.filterExtent()
+
+        if hasattr(options, "saveMetadata"):
+            options.saveMetadata = dialog.persistMetadata()
+            options.layerMetadata = layer.metadata()
+
+        if dialog.crs().isValid() and layer.crs().isValid() and dialog.crs() != layer.crs():
+            options.ct = QgsCoordinateTransform(layer.crs(), dialog.crs(), QgsProject.instance())
+
+        return options
+
+    def _write_layer(self, layer, filename, options):
+        """Write one vector layer to disk"""
+
+        try:
+            result = QgsVectorFileWriter.writeAsVectorFormatV3(
+                layer,
+                filename,
+                QgsProject.instance().transformContext(),
+                options,
+            )
+        except AttributeError:
+            result = QgsVectorFileWriter.writeAsVectorFormatV2(
+                layer,
+                filename,
+                QgsProject.instance().transformContext(),
+                options,
+            )
+
+        if isinstance(result, tuple):
+            error_code = result[0]
+            error_message = result[1] if len(result) > 1 else ""
+            return error_code, error_message
+
+        return result, ""
+
+    def _add_saved_layer_to_project(self, filename, layer_name):
+        """Add the saved export back into the project"""
+
+        display_name = layer_name or os.path.splitext(os.path.basename(filename))[0]
+        uri = "{}|layername={}".format(filename, layer_name) if layer_name else filename
+        layer = QgsVectorLayer(uri, display_name, "ogr")
+
+        if not layer.isValid() and layer_name:
+            layer = QgsVectorLayer(filename, display_name, "ogr")
+
+        if layer.isValid():
+            QgsProject.instance().addMapLayer(layer)
+
     def replace_default_action(self, value):
         """Replace the default QGIS selection action with the multilayer ones
 
@@ -441,6 +778,7 @@ class MultiLayerSelect:
             self.embedded_advanced_tool_button.setDefaultAction(self.select_all_action)
             self.embedded_advanced_tool_button.addAction(self.invert_all_action)
             self.embedded_advanced_tool_button.addAction(self.select_by_expr_action)
+            self.embedded_advanced_tool_button.addAction(self.export_selection_action)
             self.embedded_advanced_tool_button.addAction(actionform)
 
             self.embedded_selection_tool_button_action = toolbar.insertWidget(
